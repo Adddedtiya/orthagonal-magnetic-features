@@ -38,12 +38,14 @@ from dinov3.mri.constants import (
     POOL_NAMES,
 )
 from dinov3.mri.fino_heads import compute_lambda
+from dinov3.mri.health_gates import HEALTH_STATUS_CODES, evaluate_checkpoint_health
 from dinov3.mri.live_eval import run_live_eval
 from dinov3.mri.meta_arch import MRIGuidedSSLMetaArch
 from dinov3.mri.schemas import (
     FinoGuideSpec,
     FinoHeadType,
     FinoMode,
+    LiveEvalReport,
     MetadataVocab,
     MriTrainConfig,
     PrecisionMode,
@@ -1157,7 +1159,8 @@ def run_training(
         if ctx.rank == 0:
             writer = SummaryWriter(log_dir=str(cfg.output_dir / _TENSORBOARD_DIRNAME))
 
-        patch_embed_trainable: bool | None = None
+        patch_embed_trainable : bool | None           = None
+        prev_eval_report      : LiveEvalReport | None = None
         consecutive_nans = 0
         latest_ckpt_path = cfg.output_dir / _LATEST_CKPT_FILENAME
 
@@ -1272,11 +1275,22 @@ def run_training(
                         batch_size      = min(cfg.batch_size_per_gpu, _DEFAULT_EVAL_BATCH_SIZE),
                         seed            = cfg.seed,
                     )
+                    health = evaluate_checkpoint_health(
+                        report,
+                        phase        = cfg.phase,
+                        embed_dim    = int(teacher_backbone.embed_dim),
+                        prior_report = prev_eval_report,
+                    )
+                    print(health.summary_line, flush=True)
+                    prev_eval_report = report
                     if writer is not None:
                         for seq_name, score in report.per_seq_rankme.items():
                             writer.add_scalar(f"eval/rankme_{seq_name}", score, next_step)
                         if report.cka_clean_vs_corrupt is not None:
                             writer.add_scalar("eval/cka_clean_vs_corrupt", report.cka_clean_vs_corrupt, next_step)
+                        writer.add_scalar(
+                            "eval/health_status_code", HEALTH_STATUS_CODES[health.overall_status], next_step
+                        )
                 _sync_barrier(ctx)
 
         return latest_ckpt_path
