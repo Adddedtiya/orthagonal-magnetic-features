@@ -1,0 +1,88 @@
+# Locked Phase 0 512px Gram+FINO preflight configuration for MRI DINOv3 ViT-Base/16 on 4x A100.
+run_name: phase0_preflight_512_fino
+phase: preflight
+shard_root: /data/shards
+val_pack_dir: /data/val_pack
+output_dir: /data/runs/phase0_preflight_512_fino
+arch: vit_base
+in_chans: 1
+patch_size: 16
+n_storage_tokens: 4
+ffn_layer: swiglu
+layerscale_init: 1.0e-5
+drop_path_rate: 0.1
+pos_embed_rope_base: 100.0
+pos_embed_rope_dtype: fp32
+global_crops_size: 512
+local_crops_size: 192
+global_crops_number: 2
+local_crops_number: 8
+physics_aug_enabled: true
+batch_size_per_gpu: 64
+grad_accum_steps: 2
+max_steps: 20
+warmup_steps: 2
+lr: 3.0e-5
+min_lr: 1.0e-6
+wd_start: 0.04
+wd_end: 0.4
+ema_start: 0.994
+ema_end: 1.0
+patch_embed_freeze_steps: 0
+dino_loss_weight: 1.0
+ibot_loss_weight: 1.0
+koleo_loss_weight: 0.1
+ibot_mask_ratio_min: 0.15
+ibot_mask_ratio_max: 0.4
+ibot_mask_prob: 0.5
+grad_clip_norm: 3.0
+gram_enabled: true
+gram_teacher_ckpt: null
+gram_loss_weight: 1.5
+gram_start_step: 0
+gram_update_freq: 1
+fino_enabled: true
+fino_lambda_max: 0.1
+fino_info_weight: 0.2
+fino_adv_guides:
+  - key: manufacturer_clean
+    num_classes: 4
+    mode: adversarial
+    loss_weight: 1.0
+    healthy_only: true
+    head_type: classifier
+  - key: field_strength_bucket
+    num_classes: 3
+    mode: adversarial
+    loss_weight: 1.0
+    healthy_only: true
+    head_type: classifier
+  - key: sub_cohort
+    num_classes: 10
+    mode: adversarial
+    loss_weight: 1.0
+    healthy_only: true
+    head_type: classifier
+fino_info_guides:
+  - key: seq
+    num_classes: 8
+    mode: informative
+    loss_weight: 1.0
+    healthy_only: false
+    head_type: classifier
+  - key: plane
+    num_classes: 3
+    mode: informative
+    loss_weight: 1.0
+    healthy_only: false
+    head_type: classifier
+eval_period_steps: 20
+checkpoint_period_steps: 20
+log_period_steps: 5
+num_workers: 8
+seed: 42
+resume_from: null
+init_student_from_teacher: true
+precision_mode: bf16
+use_cpu_override: false
+max_consecutive_nans: 3
