@@ -884,13 +884,27 @@ def _configure_cuda_tf32(cfg: MriTrainConfig, ctx: DistributedContext) -> None:
         torch.set_float32_matmul_precision("high")
 
 
+def _require_c_compiler() -> str:
+    """Resolve an executable C compiler for Triton/Inductor or abort immediately."""
+    cc_env = os.environ.get("CC")
+    if cc_env is not None and cc_env.strip():
+        resolved = shutil.which(cc_env.strip())
+        if resolved is not None:
+            return resolved
+    for candidate in ("gcc", "clang", "cc"):
+        resolved = shutil.which(candidate)
+        if resolved is not None:
+            return resolved
+    raise RuntimeError(
+        "use_torch_compile=True on CUDA requires a C compiler (gcc/clang/cc) for Triton/Inductor. "
+        "Install gcc first (e.g. `apt-get update && apt-get install -y gcc`), set CC=/path/to/gcc, "
+        "or pass --set use_torch_compile=false."
+    )
+
+
 def _compile_meta_arch_backbones(meta_arch: MRIGuidedSSLMetaArch) -> None:
     """Compile student, teacher, and optional Gram backbones in-place to keep clean state_dict keys."""
-    if shutil.which("gcc") is None and shutil.which("clang") is None and os.environ.get("CC") is None:
-        raise RuntimeError(
-            "use_torch_compile=True on CUDA requires a C compiler (gcc or clang); "
-            "install gcc or pass --set use_torch_compile=false"
-        )
+    _require_c_compiler()
     # In-place Module.compile avoids _orig_mod. prefixes and preserves DinoVisionTransformer type.
     cast(Any, meta_arch.student["backbone"]).compile()
     cast(Any, meta_arch.teacher["backbone"]).compile()
@@ -1132,6 +1146,8 @@ def run_training(
     """
     if cfg.precision_mode not in _VALID_PRECISION_MODES:
         raise ValueError(f"Unsupported precision_mode: {cfg.precision_mode!r}")
+    if cfg.use_torch_compile and (not cfg.use_cpu_override) and torch.cuda.is_available():
+        _require_c_compiler()
 
     vocab: MetadataVocab | None = None
     if cfg.fino_enabled:

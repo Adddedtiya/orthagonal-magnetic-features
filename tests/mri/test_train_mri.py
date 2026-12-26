@@ -1109,3 +1109,14 @@ def test_compile_helper_refuses_missing_compiler_and_preserves_state_dict_keys(
     assert compile_calls == ["student", "teacher", "gram"]
     exported = meta_arch.export_teacher_state_dict()
     assert not any("_orig_mod." in key for key in exported)
+
+    def _fail_if_init_called(_use_cpu_override: bool) -> object:
+        raise AssertionError("init_distributed must not run before C compiler gate")
+
+    p1_cfg = load_mri_train_config(_CONFIG_DIR / "phase1_vitb16_256.yaml")
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    monkeypatch.delenv("CC", raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(train_mri, "init_distributed", _fail_if_init_called)
+    with pytest.raises(RuntimeError, match="apt-get install -y gcc"):
+        run_training(p1_cfg)
