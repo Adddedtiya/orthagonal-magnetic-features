@@ -1,9 +1,11 @@
-"""Profile MRI DINOv3 throughput and peak CUDA memory for eager and compiled runs."""
+"""Profile MRI DINOv3 throughput, stage timing, and peak CUDA memory."""
 
 from __future__ import annotations
 
 import argparse
 import gc
+import os
+import shutil
 import sys
 import tempfile
 import time
@@ -43,10 +45,12 @@ _DEFAULT_EMA_MOMENTUM    : Final[float] = 0.996
 _DEFAULT_FINO_LAMBDA     : Final[float] = 0.05
 _PHASE1_TARGET_STEPS     : Final[int]   = 200_000
 _PHASE3_TARGET_STEPS     : Final[int]   = 20_000
-_PHASE1_BATCH_PER_GPU    : Final[int]   = 64
-_PHASE1_GRAD_ACCUM       : Final[int]   = 4
-_PHASE3_BATCH_PER_GPU    : Final[int]   = 16
-_PHASE3_GRAD_ACCUM       : Final[int]   = 8
+_PHASE1_BATCH_SMALL      : Final[int]   = 64
+_PHASE1_ACCUM_SMALL      : Final[int]   = 4
+_PHASE1_BATCH_LARGE      : Final[int]   = 128
+_PHASE1_ACCUM_LARGE      : Final[int]   = 2
+_PHASE3_BATCH_SMALL      : Final[int]   = 16
+_PHASE3_ACCUM_SMALL      : Final[int]   = 8
 _SHARDS_DIRNAME          : Final[str]   = "shards"
 _VAL_PACK_DIRNAME        : Final[str]   = "val_pack"
 _METADATA_VOCAB_FILENAME : Final[str]   = "metadata_vocab.json"
@@ -70,37 +74,46 @@ class ProfileCase:
 
 _PROFILE_CASES: Final[tuple[ProfileCase, ...]] = (
     ProfileCase(
-        label              = "phase1_256_eager",
+        label              = "p1_256_eager_tf32",
         config_relpath     = _PHASE0_256_CONFIG,
-        batch_size_per_gpu = _PHASE1_BATCH_PER_GPU,
-        grad_accum_steps   = _PHASE1_GRAD_ACCUM,
+        batch_size_per_gpu = _PHASE1_BATCH_SMALL,
+        grad_accum_steps   = _PHASE1_ACCUM_SMALL,
         enable_compile     = False,
         target_phase_steps = _PHASE1_TARGET_STEPS,
         use_fino_and_gram  = False,
     ),
     ProfileCase(
-        label              = "phase1_256_compile",
+        label              = "p1_256_compile_64",
         config_relpath     = _PHASE0_256_CONFIG,
-        batch_size_per_gpu = _PHASE1_BATCH_PER_GPU,
-        grad_accum_steps   = _PHASE1_GRAD_ACCUM,
+        batch_size_per_gpu = _PHASE1_BATCH_SMALL,
+        grad_accum_steps   = _PHASE1_ACCUM_SMALL,
         enable_compile     = True,
         target_phase_steps = _PHASE1_TARGET_STEPS,
         use_fino_and_gram  = False,
     ),
     ProfileCase(
-        label              = "phase3_512_eager",
+        label              = "p1_256_compile_128",
+        config_relpath     = _PHASE0_256_CONFIG,
+        batch_size_per_gpu = _PHASE1_BATCH_LARGE,
+        grad_accum_steps   = _PHASE1_ACCUM_LARGE,
+        enable_compile     = True,
+        target_phase_steps = _PHASE1_TARGET_STEPS,
+        use_fino_and_gram  = False,
+    ),
+    ProfileCase(
+        label              = "p3_512_eager_tf32",
         config_relpath     = _PHASE0_512_FINO_CONFIG,
-        batch_size_per_gpu = _PHASE3_BATCH_PER_GPU,
-        grad_accum_steps   = _PHASE3_GRAD_ACCUM,
+        batch_size_per_gpu = _PHASE3_BATCH_SMALL,
+        grad_accum_steps   = _PHASE3_ACCUM_SMALL,
         enable_compile     = False,
         target_phase_steps = _PHASE3_TARGET_STEPS,
         use_fino_and_gram  = True,
     ),
     ProfileCase(
-        label              = "phase3_512_compile",
+        label              = "p3_512_compile_16",
         config_relpath     = _PHASE0_512_FINO_CONFIG,
-        batch_size_per_gpu = _PHASE3_BATCH_PER_GPU,
-        grad_accum_steps   = _PHASE3_GRAD_ACCUM,
+        batch_size_per_gpu = _PHASE3_BATCH_SMALL,
+        grad_accum_steps   = _PHASE3_ACCUM_SMALL,
         enable_compile     = True,
         target_phase_steps = _PHASE3_TARGET_STEPS,
         use_fino_and_gram  = True,
@@ -111,7 +124,7 @@ _PROFILE_CASES: Final[tuple[ProfileCase, ...]] = (
 def _build_arg_parser() -> argparse.ArgumentParser:
     """Build the CLI parser for GPU throughput and VRAM profiling."""
     parser = argparse.ArgumentParser(
-        description="Benchmark Phase 1 (256px) and Phase 3 (512px Gram+FINO) eager vs torch.compile speed."
+        description="Benchmark Phase 1 (256px) and Phase 3 (512px Gram+FINO) TF32 eager vs torch.compile speed."
     )
     parser.add_argument(
         "--bundle",
@@ -143,6 +156,34 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help   = "Skip torch.compile benchmark cases.",
     )
     return parser
+
+
+def _print_environment_header() -> None:
+    """Print CUDA device properties, compiler paths, and active SDPA backend flags."""
+    props      = torch.cuda.get_device_properties(0)
+    total_gib  = float(props.total_memory) / _BYTES_PER_GIB
+    gcc_path   = shutil.which("gcc")
+    clang_path = shutil.which("clang")
+    cc_env     = os.environ.get("CC")
+    cuda_bk    = cast(Any, torch.backends.cuda)
+    print(
+        f"[profile-env] gpu={props.name} vram={total_gib:.2f}GiB "
+        f"torch={torch.__version__} cuda={torch.version.cuda} "
+        f"gcc={gcc_path} clang={clang_path} CC={cc_env} "
+        f"sdpa(flash={cuda_bk.flash_sdp_enabled()}, "
+        f"mem_eff={cuda_bk.mem_efficient_sdp_enabled()}, "
+        f"math={cuda_bk.math_sdp_enabled()})",
+        flush=True,
+    )
+
+
+def _enable_tf32() -> None:
+    """Enable TF32 matrix multiplication and cuDNN math for Ampere and newer GPUs."""
+    cuda_bk                   = cast(Any, torch.backends.cuda)
+    cudnn_bk                  = cast(Any, torch.backends.cudnn)
+    cuda_bk.matmul.allow_tf32 = True
+    cudnn_bk.allow_tf32       = True
+    torch.set_float32_matmul_precision("high")
 
 
 def _write_temp_teacher_checkpoint(config_path: Path, overrides: list[str], ckpt_path: Path) -> Path:
@@ -194,7 +235,7 @@ def _run_single_case(
     measure_steps : int,
     temp_root     : Path,
 ) -> bool:
-    """Execute one benchmark case, print timing and peak VRAM metrics, and release CUDA memory."""
+    """Execute one benchmark case, print stage timing and peak VRAM, and release CUDA memory."""
     shards_dir = bundle_dir / _SHARDS_DIRNAME
     val_dir    = bundle_dir / _VAL_PACK_DIRNAME
     out_dir    = temp_root / case.label
@@ -213,14 +254,14 @@ def _run_single_case(
     loader    : Any                         = None
     iterator  : Any                         = None
 
-    mode_label = "tf32=high compile=on" if case.enable_compile else "tf32=default compile=off"
+    mode_label = "tf32=high compile=on" if case.enable_compile else "tf32=high compile=off"
     print(
         f"\n[profile] starting {case.label} ({mode_label}, bs={case.batch_size_per_gpu}x{case.grad_accum_steps})",
         flush=True,
     )
 
     try:
-        torch.set_float32_matmul_precision("high" if case.enable_compile else "highest")
+        _enable_tf32()
         ctx = init_distributed(False)
         seed_all_ranks(42, ctx.rank)
 
@@ -273,7 +314,9 @@ def _run_single_case(
 
         torch.cuda.reset_peak_memory_stats(ctx.device)
         data_s = 0.0
-        gpu_s  = 0.0
+        fwd_s  = 0.0
+        bwd_s  = 0.0
+        opt_s  = 0.0
         for step_idx in range(measure_steps):
             optimizer.zero_grad(set_to_none=True)
             for _ in range(cfg.grad_accum_steps):
@@ -290,25 +333,32 @@ def _run_single_case(
                         strict_finite_metrics = False,
                     )
                     scaled_loss = loss / float(cfg.grad_accum_steps)
-                scaled_loss.backward()  # type: ignore[no-untyped-call]
                 torch.cuda.synchronize()
                 t2 = time.perf_counter()
+                scaled_loss.backward()  # type: ignore[no-untyped-call]
+                torch.cuda.synchronize()
+                t3 = time.perf_counter()
                 data_s += t1 - t0
-                gpu_s += t2 - t1
+                fwd_s += t2 - t1
+                bwd_s += t3 - t2
             t_opt = time.perf_counter()
             optimizer.step()
             meta_arch.update_ema(_DEFAULT_EMA_MOMENTUM)
             torch.cuda.synchronize()
-            gpu_s += time.perf_counter() - t_opt
+            opt_s += time.perf_counter() - t_opt
 
-        avg_data_s        = data_s / float(measure_steps)
-        avg_gpu_s         = gpu_s / float(measure_steps)
-        step_s            = avg_data_s + avg_gpu_s
+        steps_f           = float(measure_steps)
+        avg_data_s        = data_s / steps_f
+        avg_fwd_s         = fwd_s / steps_f
+        avg_bwd_s         = bwd_s / steps_f
+        avg_opt_s         = opt_s / steps_f
+        step_s            = avg_data_s + avg_fwd_s + avg_bwd_s + avg_opt_s
         peak_alloc_gib    = float(torch.cuda.max_memory_allocated(ctx.device)) / _BYTES_PER_GIB
         peak_reserved_gib = float(torch.cuda.max_memory_reserved(ctx.device)) / _BYTES_PER_GIB
         est_days          = (step_s * float(case.target_phase_steps)) / _SECONDS_PER_DAY
         print(
-            f"{case.label:<20s} | step={step_s:.3f}s | data={avg_data_s:.3f}s | gpu={avg_gpu_s:.3f}s | "
+            f"{case.label:<20s} | step={step_s:.3f}s "
+            f"(data={avg_data_s:.3f} fwd={avg_fwd_s:.3f} bwd={avg_bwd_s:.3f} opt={avg_opt_s:.3f}) | "
             f"warmup={warmup_s:.1f}s | peak_alloc={peak_alloc_gib:.2f} GiB | "
             f"peak_res={peak_reserved_gib:.2f} GiB | est_{case.target_phase_steps // 1000}k={est_days:.2f}d",
             flush=True,
@@ -336,6 +386,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required to run profile_mri_throughput.py")
 
+    _print_environment_header()
     cases  = tuple(case for case in _PROFILE_CASES if not (args.skip_compile and case.enable_compile))
     all_ok = True
     with tempfile.TemporaryDirectory(prefix="mri_profile_") as tmp_dir:
