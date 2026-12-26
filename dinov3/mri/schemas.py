@@ -264,6 +264,7 @@ class MriTrainConfig:
     init_student_from_teacher : bool
     precision_mode            : PrecisionMode
     use_cpu_override          : bool = False
+    use_torch_compile         : bool = False
     max_consecutive_nans      : int  = MAX_CONSECUTIVE_NANS
 
     def __post_init__(self) -> None:

@@ -18,8 +18,8 @@ local_crops_size: 192
 global_crops_number: 2
 local_crops_number: 8
 physics_aug_enabled: true
-batch_size_per_gpu: 64
-grad_accum_steps: 2
+batch_size_per_gpu: 16
+grad_accum_steps: 8
 max_steps: 20
 warmup_steps: 2
 lr: 3.0e-5
@@ -85,4 +85,5 @@ resume_from: null
 init_student_from_teacher: true
 precision_mode: bf16
 use_cpu_override: false
+use_torch_compile: true
 max_consecutive_nans: 3

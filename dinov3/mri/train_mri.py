@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import random
+import shutil
 import sys
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
@@ -266,7 +267,8 @@ def load_mri_train_config(yaml_path: Path, overrides: Sequence[str] = ()) -> Mri
             "(fp16 and GradScaler are disallowed)"
         )
 
-    use_cpu_override = _parse_bool(mapping, "use_cpu_override", context) if "use_cpu_override" in mapping else False
+    use_cpu_override  = _parse_bool(mapping, "use_cpu_override", context) if "use_cpu_override" in mapping else False
+    use_torch_compile = _parse_bool(mapping, "use_torch_compile", context) if "use_torch_compile" in mapping else False
     max_nans = (
         _parse_int(mapping, "max_consecutive_nans", context)
         if "max_consecutive_nans" in mapping
@@ -330,6 +332,7 @@ def load_mri_train_config(yaml_path: Path, overrides: Sequence[str] = ()) -> Mri
         init_student_from_teacher = _parse_bool(mapping, "init_student_from_teacher", context),
         precision_mode            = cast(PrecisionMode, precision_val),
         use_cpu_override          = use_cpu_override,
+        use_torch_compile         = use_torch_compile,
         max_consecutive_nans      = max_nans,
     )
 
@@ -871,6 +874,30 @@ def _build_meta_arch(cfg: MriTrainConfig, *, init_teacher_ckpt: Path | None) -> 
     return meta_arch
 
 
+def _configure_cuda_tf32(cfg: MriTrainConfig, ctx: DistributedContext) -> None:
+    """Enable TF32 matrix multiplication and cuDNN math for CUDA bf16 runs."""
+    if ctx.device.type == "cuda" and cfg.precision_mode == "bf16":
+        cuda_bk                   = cast(Any, torch.backends.cuda)
+        cudnn_bk                  = cast(Any, torch.backends.cudnn)
+        cuda_bk.matmul.allow_tf32 = True
+        cudnn_bk.allow_tf32       = True
+        torch.set_float32_matmul_precision("high")
+
+
+def _compile_meta_arch_backbones(meta_arch: MRIGuidedSSLMetaArch) -> None:
+    """Compile student, teacher, and optional Gram backbones in-place to keep clean state_dict keys."""
+    if shutil.which("gcc") is None and shutil.which("clang") is None and os.environ.get("CC") is None:
+        raise RuntimeError(
+            "use_torch_compile=True on CUDA requires a C compiler (gcc or clang); "
+            "install gcc or pass --set use_torch_compile=false"
+        )
+    # In-place Module.compile avoids _orig_mod. prefixes and preserves DinoVisionTransformer type.
+    cast(Any, meta_arch.student["backbone"]).compile()
+    cast(Any, meta_arch.teacher["backbone"]).compile()
+    if meta_arch.gram_teacher is not None:
+        cast(Any, meta_arch.gram_teacher).compile()
+
+
 def _select_autocast_context(cfg: MriTrainConfig, ctx: DistributedContext) -> contextlib.AbstractContextManager[Any]:
     """Return CUDA bf16 autocast when configured on CUDA, else strict fp32 nullcontext."""
     if ctx.device.type == "cuda" and cfg.precision_mode == "bf16":
@@ -1116,6 +1143,7 @@ def run_training(
         _validate_vocab_against_guides(cfg, vocab)
 
     ctx = init_distributed(cfg.use_cpu_override)
+    _configure_cuda_tf32(cfg, ctx)
     writer: SummaryWriter | None = None
     try:
         seed_all_ranks(cfg.seed, ctx.rank)
@@ -1143,6 +1171,9 @@ def run_training(
                 rank                   = ctx.rank,
                 base_seed              = cfg.seed,
             )
+
+        if cfg.use_torch_compile and ctx.device.type == "cuda":
+            _compile_meta_arch_backbones(meta_arch)
 
         ddp_model: DistributedDataParallel | None = None
         if ctx.is_distributed:
@@ -1263,6 +1294,8 @@ def run_training(
 
             if do_eval:
                 if ctx.rank == 0:
+                    if ctx.device.type == "cuda":
+                        torch.cuda.empty_cache()
                     teacher_backbone = cast(DinoVisionTransformer, meta_arch.teacher["backbone"])
                     report = run_live_eval(
                         teacher_backbone,

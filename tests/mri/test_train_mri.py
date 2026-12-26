@@ -395,8 +395,9 @@ def test_load_all_locked_yaml_configs() -> None:
     assert p0.phase == "preflight"
     assert p0.global_crops_size == PHASE1_GLOBAL_SIZE
     assert p0.local_crops_size == PHASE1_LOCAL_SIZE
-    assert p0.batch_size_per_gpu == 256
-    assert p0.grad_accum_steps == 1
+    assert p0.batch_size_per_gpu == 64
+    assert p0.grad_accum_steps == 4
+    assert p0.use_torch_compile
     assert p0.max_steps == 50
     assert p0.warmup_steps == 5
     assert p0.lr == pytest.approx(5.0e-4)
@@ -414,7 +415,10 @@ def test_load_all_locked_yaml_configs() -> None:
     assert p0_512.phase == "preflight"
     assert p0_512.global_crops_size == PHASE2_GLOBAL_SIZE
     assert p0_512.local_crops_size == PHASE2_LOCAL_SIZE
+    assert p0_512.batch_size_per_gpu == 16
+    assert p0_512.grad_accum_steps == 8
     assert p0_512.batch_size_per_gpu * p0_512.grad_accum_steps * _WORLD_SIZE_4_GPU == 512
+    assert p0_512.use_torch_compile
     assert p0_512.max_steps == 20
     assert p0_512.warmup_steps == 2
     assert p0_512.lr == pytest.approx(3.0e-5)
@@ -442,7 +446,10 @@ def test_load_all_locked_yaml_configs() -> None:
     assert p1.phase == "phase1"
     assert p1.global_crops_size == PHASE1_GLOBAL_SIZE
     assert p1.local_crops_size == PHASE1_LOCAL_SIZE
+    assert p1.batch_size_per_gpu == 64
+    assert p1.grad_accum_steps == 4
     assert p1.batch_size_per_gpu * p1.grad_accum_steps * _WORLD_SIZE_4_GPU == 1024
+    assert p1.use_torch_compile
     assert p1.max_steps == 200_000
     assert p1.warmup_steps == 20_000
     assert p1.lr == pytest.approx(1.5e-3)
@@ -463,7 +470,10 @@ def test_load_all_locked_yaml_configs() -> None:
     assert p2.phase == "phase2"
     assert p2.global_crops_size == PHASE2_GLOBAL_SIZE
     assert p2.local_crops_size == PHASE2_LOCAL_SIZE
+    assert p2.batch_size_per_gpu == 16
+    assert p2.grad_accum_steps == 8
     assert p2.batch_size_per_gpu * p2.grad_accum_steps * _WORLD_SIZE_4_GPU == 512
+    assert p2.use_torch_compile
     assert p2.max_steps == 20_000
     assert p2.warmup_steps == 2_000
     assert p2.lr == pytest.approx(5.0e-5)
@@ -478,7 +488,10 @@ def test_load_all_locked_yaml_configs() -> None:
     assert p3.phase == "phase3"
     assert p3.global_crops_size == PHASE2_GLOBAL_SIZE
     assert p3.local_crops_size == PHASE2_LOCAL_SIZE
+    assert p3.batch_size_per_gpu == 16
+    assert p3.grad_accum_steps == 8
     assert p3.batch_size_per_gpu * p3.grad_accum_steps * _WORLD_SIZE_4_GPU == 512
+    assert p3.use_torch_compile
     assert p3.max_steps == 20_000
     assert p3.warmup_steps == 1_000
     assert p3.lr == pytest.approx(3.0e-5)
@@ -1054,3 +1067,45 @@ def test_collator_and_augmentation_are_picklable_and_worker_pin_runs() -> None:
             num_workers    = 0,
             worker_init_fn = pin_worker_single_thread,
         )
+
+
+def test_compile_helper_refuses_missing_compiler_and_preserves_state_dict_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Require a C compiler and compile student, teacher, and Gram backbones in-place."""
+    meta_arch = MRIGuidedSSLMetaArch(
+        student_backbone    = _build_tiny_backbone(),
+        gram_enabled        = True,
+        gram_loss_weight    = 1.5,
+        fino_enabled        = False,
+        out_dim             = _TINY_OUT_DIM,
+        head_hidden_dim     = _TINY_HIDDEN_DIM,
+        head_bottleneck_dim = _TINY_BOTTLENECK_DIM,
+        head_nlayers        = _TINY_HEAD_NLAYERS,
+    )
+
+    import shutil
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    monkeypatch.delenv("CC", raising=False)
+    with pytest.raises(RuntimeError, match="requires a C compiler"):
+        train_mri._compile_meta_arch_backbones(meta_arch)
+
+    compile_calls: list[str] = []
+
+    def _make_recorder(tag: str) -> object:
+        def _record(**_kwargs: object) -> None:
+            compile_calls.append(tag)
+
+        return _record
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/gcc" if name == "gcc" else None)
+    monkeypatch.setattr(meta_arch.student["backbone"], "compile", _make_recorder("student"))
+    monkeypatch.setattr(meta_arch.teacher["backbone"], "compile", _make_recorder("teacher"))
+    assert meta_arch.gram_teacher is not None
+    monkeypatch.setattr(meta_arch.gram_teacher, "compile", _make_recorder("gram"))
+
+    train_mri._compile_meta_arch_backbones(meta_arch)
+    assert compile_calls == ["student", "teacher", "gram"]
+    exported = meta_arch.export_teacher_state_dict()
+    assert not any("_orig_mod." in key for key in exported)
