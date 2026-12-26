@@ -46,26 +46,26 @@ fino_lambda_max: 0.1
 fino_info_weight: 0.2
 fino_adv_guides:
   - key: manufacturer_clean
-    num_classes: 4
+    num_classes: 5
     mode: adversarial
     loss_weight: 1.0
     healthy_only: true
     head_type: classifier
   - key: field_strength_bucket
-    num_classes: 3
+    num_classes: 6
     mode: adversarial
     loss_weight: 1.0
     healthy_only: true
     head_type: classifier
   - key: sub_cohort
-    num_classes: 10
+    num_classes: 767
     mode: adversarial
     loss_weight: 1.0
     healthy_only: true
     head_type: classifier
 fino_info_guides:
   - key: seq
-    num_classes: 8
+    num_classes: 7
     mode: informative
     loss_weight: 1.0
     healthy_only: false

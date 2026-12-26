@@ -429,6 +429,14 @@ def test_load_all_locked_yaml_configs() -> None:
     assert p0_512.precision_mode == "bf16"
     assert all(g.healthy_only and g.head_type == "classifier" for g in p0_512.fino_adv_guides)
     assert all((not g.healthy_only) and g.loss_weight == pytest.approx(1.0) for g in p0_512.fino_info_guides)
+    expected_guide_classes = {
+        "manufacturer_clean": 5,
+        "field_strength_bucket": 6,
+        "sub_cohort": 767,
+        "seq": 7,
+        "plane": 3,
+    }
+    assert {g.key: g.num_classes for g in (*p0_512.fino_adv_guides, *p0_512.fino_info_guides)} == expected_guide_classes
 
     p1 = load_mri_train_config(_CONFIG_DIR / "phase1_vitb16_256.yaml")
     assert p1.phase == "phase1"
@@ -485,6 +493,7 @@ def test_load_all_locked_yaml_configs() -> None:
     assert all(g.healthy_only and g.head_type == "classifier" for g in p3.fino_adv_guides)
     assert {g.key for g in p3.fino_info_guides} == {"seq", "plane"}
     assert all((not g.healthy_only) and g.loss_weight == pytest.approx(1.0) for g in p3.fino_info_guides)
+    assert {g.key: g.num_classes for g in (*p3.fino_adv_guides, *p3.fino_info_guides)} == expected_guide_classes
 
 
 def test_config_rejects_unknown_keys_and_fp16_and_accepts_overrides(tmp_path: Path) -> None:
@@ -826,7 +835,7 @@ def test_vocab_validation_refuses_missing_key_and_undersized_guide(tmp_path: Pat
     undersized_path.write_text(
         json.dumps(
             {
-                "manufacturer_clean": {"A": 0, "B": 1, "C": 2, "D": 3, "E": 4},
+                "manufacturer_clean": {"A": 0, "B": 1, "C": 2, "D": 3, "E": 4, "F": 5},
                 "field_strength_bucket": {"1.5T": 0, "3T": 1},
                 "sub_cohort": {"s1": 0, "s2": 1},
                 "seq": {"T1": 0, "T2": 1},
